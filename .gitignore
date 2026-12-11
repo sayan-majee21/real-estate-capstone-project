@@ -48,3 +48,8 @@ desktop.ini
 .idea/
 *.sublime-project
 *.sublime-workspace
+
+# Generated model artifacts & visualization caches
+*.pkl
+data_viz1.csv
+catboost_info/
