@@ -55,6 +55,9 @@ This project delivers a complete data science pipeline to solve these challenges
 ├── insights-module.ipynb                                  # Step 15: OLS & Ridge coefficient insights
 ├── recommender-system.ipynb                               # Step 16: Multi-criteria property recommender
 │
+├── backend.py                                             # FastAPI REST backend (prediction, analytics, recommender)
+├── app.py                                                 # Plain multi-view Streamlit frontend
+├── tests/test_app.py                                      # Pytest unit & UI integration tests
 ├── requirements.txt                                       # Python dependencies
 ├── .gitignore                                             # Git ignore rules
 └── README.md                                              # Project documentation
@@ -126,7 +129,23 @@ This project delivers a complete data science pipeline to solve these challenges
    pip install -r requirements.txt
    ```
 
-4. **Launch Jupyter**:
+4. **Run the Web Application (FastAPI + Streamlit)**:
+   Open two terminals in the project directory:
+   ```bash
+   # Terminal 1: Start FastAPI backend (Swagger docs at http://127.0.0.1:8000/docs)
+   uvicorn backend:app --reload
+
+   # Terminal 2: Start Streamlit frontend (opens at http://localhost:8501)
+   streamlit run app.py
+   ```
+   *(If `pipeline.pkl`, `df.pkl`, `data_viz1.csv`, or `feature_text.pkl` are not present locally, `backend.py` automatically builds them from the tracked CSV files at startup.)*
+
+5. **Run Automated Tests**:
+   ```bash
+   pytest tests/test_app.py -v
+   ```
+
+6. **Launch Jupyter (Optional, for Notebooks)**:
    ```bash
    jupyter notebook
    ```

@@ -53,3 +53,8 @@ desktop.ini
 *.pkl
 data_viz1.csv
 catboost_info/
+
+# Local worktrees, pytest cache & Superpowers workspace
+.worktrees/
+.superpowers/
+.pytest_cache/
