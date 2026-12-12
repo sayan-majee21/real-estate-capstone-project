@@ -1,15 +1,18 @@
 import ast
+import logging
 import pickle
 import re
+import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import category_encoders as ce
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -35,20 +38,23 @@ FEATURE_COLUMNS = [
 
 FURNISHING_MAP = {0.0: "unfurnished", 1.0: "semifurnished", 2.0: "furnished"}
 
+logger = logging.getLogger("gurgaon_api")
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
 
 class PredictRequest(BaseModel):
-    property_type: str
-    sector: str
+    property_type: Literal["flat", "house"]
+    sector: NonEmptyStr
     bedRoom: float = Field(..., gt=0, le=20)
     bathroom: float = Field(..., gt=0, le=20)
-    balcony: str
-    agePossession: str
+    balcony: NonEmptyStr
+    agePossession: NonEmptyStr
     built_up_area: float = Field(..., gt=0, le=50000)
     servant_room: float = Field(0.0, ge=0, le=5)
     store_room: float = Field(0.0, ge=0, le=5)
-    furnishing_type: str
-    luxury_category: str
-    floor_category: str
+    furnishing_type: NonEmptyStr
+    luxury_category: NonEmptyStr
+    floor_category: NonEmptyStr
 
 
 class RecommendRequest(BaseModel):
@@ -58,6 +64,102 @@ class RecommendRequest(BaseModel):
     property_name: str | None = None
     top_n: int = Field(5, ge=1, le=25)
 
+    @model_validator(mode="after")
+    def validate_mode_inputs(self) -> "RecommendRequest":
+        if self.landmark is not None:
+            self.landmark = self.landmark.strip()
+        if self.property_name is not None:
+            self.property_name = self.property_name.strip()
+        if self.mode == "landmark" and not self.landmark:
+            raise ValueError("landmark is required when mode is 'landmark'")
+        if self.mode == "similar" and not self.property_name:
+            raise ValueError("property_name is required when mode is 'similar'")
+        return self
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"]
+
+
+class SummaryStats(BaseModel):
+    total_properties: int
+    total_sectors: int
+    total_apartments: int
+    median_price_cr: float
+
+
+class OptionsResponse(BaseModel):
+    property_types: list[str]
+    sectors: list[str]
+    balconies: list[str]
+    age_options: list[str]
+    furnishing_options: list[str]
+    luxury_options: list[str]
+    floor_options: list[str]
+    landmarks: list[str]
+    apartments: list[str]
+    summary: SummaryStats
+
+
+class PredictResponse(BaseModel):
+    predicted_cr: float
+    low_cr: float
+    high_cr: float
+    price_per_sqft: float
+    sector_median_cr: float | None
+    sector_listing_count: int
+
+
+class SectorSummaryItem(BaseModel):
+    sector: str
+    price: float | None
+    price_per_sqft: float | None
+    built_up_area: float | None
+    latitude: float | None
+    longitude: float | None
+    listing_count: int
+
+
+class ListingItem(BaseModel):
+    property_type: str
+    sector: str
+    price: float
+    price_per_sqft: float
+    bedRoom: float
+    built_up_area: float
+
+
+class PriceDriverItem(BaseModel):
+    feature: str
+    coefficient: float
+    abs_impact: float
+
+
+class AnalyticsResponse(BaseModel):
+    sector_summary: list[SectorSummaryItem]
+    listings: list[ListingItem]
+    feature_text: str
+    price_drivers: list[PriceDriverItem]
+
+
+class LandmarkResult(BaseModel):
+    property_name: str
+    distance_km: float
+    property_subname: str
+    link: str
+
+
+class SimilarResult(BaseModel):
+    property_name: str
+    similarity_score: float
+    property_subname: str
+    link: str
+
+
+class RecommendResponse(BaseModel):
+    mode: Literal["landmark", "similar"]
+    results: list[LandmarkResult | SimilarResult]
+
 
 def _load_or_train_model(base: Path) -> tuple[Pipeline, pd.DataFrame, pd.DataFrame]:
     post_fs_df = pd.read_csv(base / "gurgaon_properties_post_feature_selection_v2.csv")
@@ -66,6 +168,7 @@ def _load_or_train_model(base: Path) -> tuple[Pipeline, pd.DataFrame, pd.DataFra
     pipeline_path = base / "pipeline.pkl"
     df_path = base / "df.pkl"
     if pipeline_path.exists() and df_path.exists():
+        # Trusted local build artifacts resolved under repo base_dir only (never user paths).
         with open(pipeline_path, "rb") as f:
             pipeline = pickle.load(f)
         with open(df_path, "rb") as f:
@@ -120,6 +223,7 @@ def _load_analytics_sources(base: Path) -> tuple[pd.DataFrame, pd.DataFrame, str
 
     feat_path = base / "feature_text.pkl"
     if feat_path.exists():
+        # Trusted local build artifact resolved under repo base_dir only.
         with open(feat_path, "rb") as f:
             feature_text = pickle.load(f)
     else:
@@ -232,13 +336,28 @@ def _build_recommender_data(base: Path) -> dict:
     location_df.index = app_df["PropertyName"]
     location_df = location_df.dropna(axis=1, how="all").fillna(54000.0)
     cosine_sim3 = cosine_similarity(StandardScaler().fit_transform(location_df))
+    sim_matrix = 30.0 * cosine_sim1 + 20.0 * cosine_sim2 + 8.0 * cosine_sim3
+    apartment_records = [
+        {
+            "property_name": str(row["PropertyName"]),
+            "property_subname": str(row["PropertySubName"]),
+            "link": str(row["Link"]),
+        }
+        for _, row in app_df.iterrows()
+    ]
+    apartments_by_name = {rec["property_name"]: rec for rec in apartment_records}
+    property_to_idx = {rec["property_name"]: i for i, rec in enumerate(apartment_records)}
 
     return {
         "apartments_df": app_df,
+        "apartment_records": apartment_records,
+        "apartments_by_name": apartments_by_name,
+        "property_to_idx": property_to_idx,
         "location_df": location_df,
         "cosine_sim1": cosine_sim1,
         "cosine_sim2": cosine_sim2,
         "cosine_sim3": cosine_sim3,
+        "sim_matrix": sim_matrix,
     }
 
 
@@ -272,12 +391,31 @@ def _compute_price_drivers(post_fs_df: pd.DataFrame) -> list[dict]:
     return drivers.to_dict(orient="records")
 
 
+def _df_to_json_records(df: pd.DataFrame) -> list[dict]:
+    clean = df.replace([np.inf, -np.inf], np.nan)
+    return clean.astype(object).where(pd.notna(clean), None).to_dict(orient="records")
+
+
 def load_all_data(base_dir: Path | str = ".") -> dict:
     base = Path(base_dir)
     pipeline, X, post_fs_df = _load_or_train_model(base)
     viz_df, cleaned_v1_df, feature_text = _load_analytics_sources(base)
     rec_data = _build_recommender_data(base)
     price_drivers = _compute_price_drivers(post_fs_df)
+
+    sector_summary_df = (
+        viz_df.groupby("sector", as_index=False)
+        .agg(
+            price=("price", "mean"),
+            price_per_sqft=("price_per_sqft", "mean"),
+            built_up_area=("built_up_area", "mean"),
+            latitude=("latitude", "mean"),
+            longitude=("longitude", "mean"),
+            listing_count=("price", "count"),
+        )
+        .round(4)
+    )
+    listings_df = viz_df[["property_type", "sector", "price", "price_per_sqft", "bedRoom", "built_up_area"]]
 
     return {
         "pipeline": pipeline,
@@ -287,6 +425,8 @@ def load_all_data(base_dir: Path | str = ".") -> dict:
         "cleaned_v1_df": cleaned_v1_df,
         "feature_text": feature_text,
         "price_drivers": price_drivers,
+        "sector_summary": _df_to_json_records(sector_summary_df),
+        "listings": _df_to_json_records(listings_df),
         **rec_data,
     }
 
@@ -299,11 +439,32 @@ def create_app(base_dir: Path | str = ".") -> FastAPI:
 
     api_app = FastAPI(title="Gurgaon Real Estate API", version="1.0.0", lifespan=lifespan)
 
-    @api_app.get("/health")
+    @api_app.middleware("http")
+    async def add_request_context(request: Request, call_next) -> Response:
+        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+        start = time.perf_counter()
+        response = await call_next(request)
+        duration_ms = (time.perf_counter() - start) * 1000.0
+        response.headers["X-Request-ID"] = request_id
+        response.headers["X-Process-Time-Ms"] = f"{duration_ms:.2f}"
+        logger.info(
+            "method=%s path=%s status=%s duration_ms=%.2f request_id=%s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+            request_id,
+        )
+        return response
+
+    @api_app.get("/health", response_model=HealthResponse)
     def health():
+        data = getattr(api_app.state, "data", None)
+        if not data or "pipeline" not in data:
+            raise HTTPException(status_code=503, detail="Service not ready")
         return {"status": "ok"}
 
-    @api_app.get("/options")
+    @api_app.get("/options", response_model=OptionsResponse)
     def options():
         data = api_app.state.data
         X: pd.DataFrame = data["X"]
@@ -327,7 +488,7 @@ def create_app(base_dir: Path | str = ".") -> FastAPI:
             },
         }
 
-    @api_app.post("/predict")
+    @api_app.post("/predict", response_model=PredictResponse)
     def predict(req: PredictRequest):
         data = api_app.state.data
         pipeline: Pipeline = data["pipeline"]
@@ -368,42 +529,27 @@ def create_app(base_dir: Path | str = ".") -> FastAPI:
             "sector_listing_count": int(len(sector_rows)),
         }
 
-    @api_app.get("/analytics")
+    @api_app.get("/analytics", response_model=AnalyticsResponse)
     def analytics(sector: str = Query("overall")):
         data = api_app.state.data
-        viz_df: pd.DataFrame = data["viz_df"]
         cleaned_v1_df: pd.DataFrame = data["cleaned_v1_df"]
-
-        sector_summary = (
-            viz_df.groupby("sector", as_index=False)
-            .agg(
-                price=("price", "mean"),
-                price_per_sqft=("price_per_sqft", "mean"),
-                built_up_area=("built_up_area", "mean"),
-                latitude=("latitude", "mean"),
-                longitude=("longitude", "mean"),
-                listing_count=("price", "count"),
-            )
-            .round(4)
-        )
-        listings = viz_df[["property_type", "sector", "price", "price_per_sqft", "bedRoom", "built_up_area"]].copy()
         feature_text = data["feature_text"] if sector == "overall" else _extract_feature_text(cleaned_v1_df, sector)
 
         return {
-            "sector_summary": sector_summary.to_dict(orient="records"),
-            "listings": listings.to_dict(orient="records"),
+            "sector_summary": data["sector_summary"],
+            "listings": data["listings"],
             "feature_text": feature_text,
             "price_drivers": data["price_drivers"],
         }
 
-    @api_app.post("/recommend")
+    @api_app.post("/recommend", response_model=RecommendResponse)
     def recommend(req: RecommendRequest):
         data = api_app.state.data
-        app_df: pd.DataFrame = data["apartments_df"]
         location_df: pd.DataFrame = data["location_df"]
+        apartments_by_name: dict[str, dict] = data["apartments_by_name"]
 
         if req.mode == "landmark":
-            if not req.landmark or req.landmark not in location_df.columns:
+            if req.landmark not in location_df.columns:
                 raise HTTPException(status_code=404, detail=f"Landmark not found: {req.landmark}")
             max_meters = req.max_km * 1000.0
             nearby = (
@@ -413,31 +559,33 @@ def create_app(base_dir: Path | str = ".") -> FastAPI:
             )
             results = []
             for prop_name, meters in nearby.items():
-                match = app_df[app_df["PropertyName"] == prop_name].iloc[0]
+                meta = apartments_by_name[prop_name]
                 results.append({
                     "property_name": prop_name,
                     "distance_km": round(float(meters) / 1000.0, 2),
-                    "property_subname": match["PropertySubName"],
-                    "link": match["Link"],
+                    "property_subname": meta["property_subname"],
+                    "link": meta["link"],
                 })
             return {"mode": "landmark", "results": results}
 
-        if not req.property_name or req.property_name not in location_df.index:
+        property_to_idx: dict[str, int] = data["property_to_idx"]
+        if req.property_name not in property_to_idx:
             raise HTTPException(status_code=404, detail=f"Property not found: {req.property_name}")
 
-        sim_matrix = 30.0 * data["cosine_sim1"] + 20.0 * data["cosine_sim2"] + 8.0 * data["cosine_sim3"]
-        idx = location_df.index.get_loc(req.property_name)
+        sim_matrix = data["sim_matrix"]
+        apartment_records = data["apartment_records"]
+        idx = property_to_idx[req.property_name]
         scored = sorted(enumerate(sim_matrix[idx]), key=lambda x: x[1], reverse=True)
         top_matches = [item for item in scored if item[0] != idx][: req.top_n]
 
         results = []
         for match_idx, score in top_matches:
-            row = app_df.iloc[match_idx]
+            rec = apartment_records[match_idx]
             results.append({
-                "property_name": row["PropertyName"],
+                "property_name": rec["property_name"],
                 "similarity_score": round(float(score), 4),
-                "property_subname": row["PropertySubName"],
-                "link": row["Link"],
+                "property_subname": rec["property_subname"],
+                "link": rec["link"],
             })
         return {"mode": "similar", "results": results}
 

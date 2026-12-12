@@ -10,6 +10,18 @@ from wordcloud import WordCloud
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
+def format_api_error(exc: requests.RequestException) -> str:
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        try:
+            detail = resp.json().get("detail")
+            if detail:
+                return str(detail)
+        except (ValueError, AttributeError):
+            pass
+    return str(exc)
+
+
 def api_get(path: str, params: dict | None = None) -> dict:
     resp = requests.get(f"{API_URL}{path}", params=params, timeout=30)
     resp.raise_for_status()
@@ -86,7 +98,7 @@ def render_predictor(options: dict) -> None:
         try:
             result = api_post("/predict", payload)
         except requests.RequestException as exc:
-            st.error(f"Prediction request failed: {exc}")
+            st.error(f"Prediction request failed: {format_api_error(exc)}")
             return
 
         c1, c2, c3, c4 = st.columns(4)
@@ -108,7 +120,7 @@ def render_analytics(options: dict) -> None:
     try:
         data = api_get("/analytics", params={"sector": selected_sector})
     except requests.RequestException as exc:
-        st.error(f"Failed to load analytics data: {exc}")
+        st.error(f"Failed to load analytics data: {format_api_error(exc)}")
         return
 
     sector_df = pd.DataFrame(data["sector_summary"])
@@ -136,26 +148,32 @@ def render_analytics(options: dict) -> None:
         st.subheader("Built-up Area vs. Price")
         prop_filter = st.selectbox("Property Type Filter", ["all"] + options["property_types"])
         filtered = listings_df if prop_filter == "all" else listings_df[listings_df["property_type"] == prop_filter]
-        scatter_fig = px.scatter(
-            filtered,
-            x="built_up_area",
-            y="price",
-            color="bedRoom",
-            hover_data=["sector", "property_type"],
-            labels={"built_up_area": "Built-up Area (sq.ft.)", "price": "Price (Cr)", "bedRoom": "Bedrooms"},
-        )
-        st.plotly_chart(scatter_fig, use_container_width=True)
+        if filtered.empty:
+            st.info("No listings available for this property type filter.")
+        else:
+            scatter_fig = px.scatter(
+                filtered,
+                x="built_up_area",
+                y="price",
+                color="bedRoom",
+                hover_data=["sector", "property_type"],
+                labels={"built_up_area": "Built-up Area (sq.ft.)", "price": "Price (Cr)", "bedRoom": "Bedrooms"},
+            )
+            st.plotly_chart(scatter_fig, use_container_width=True)
 
     with col_right:
         st.subheader("Price Distribution by BHK (1-4 BHK)")
         bhk_df = listings_df[listings_df["bedRoom"] <= 4]
-        box_fig = px.box(
-            bhk_df,
-            x="bedRoom",
-            y="price",
-            labels={"bedRoom": "Bedrooms", "price": "Price (Cr)"},
-        )
-        st.plotly_chart(box_fig, use_container_width=True)
+        if bhk_df.empty:
+            st.info("No 1-4 BHK listings available.")
+        else:
+            box_fig = px.box(
+                bhk_df,
+                x="bedRoom",
+                y="price",
+                labels={"bedRoom": "Bedrooms", "price": "Price (Cr)"},
+            )
+            st.plotly_chart(box_fig, use_container_width=True)
 
     col_wc, col_drv = st.columns(2)
     with col_wc:
@@ -196,7 +214,7 @@ def render_recommender(options: dict) -> None:
             try:
                 res = api_post("/recommend", {"mode": "landmark", "landmark": landmark, "max_km": float(max_km)})
             except requests.RequestException as exc:
-                st.error(f"Recommendation request failed: {exc}")
+                st.error(f"Recommendation request failed: {format_api_error(exc)}")
                 return
             rows = res["results"]
             if not rows:
@@ -216,15 +234,19 @@ def render_recommender(options: dict) -> None:
             try:
                 res = api_post("/recommend", {"mode": "similar", "property_name": apartment, "top_n": int(top_n)})
             except requests.RequestException as exc:
-                st.error(f"Recommendation request failed: {exc}")
+                st.error(f"Recommendation request failed: {format_api_error(exc)}")
                 return
-            df_res = pd.DataFrame(res["results"])
-            st.dataframe(
-                df_res,
-                use_container_width=True,
-                hide_index=True,
-                column_config={"link": st.column_config.LinkColumn("Listing Link")},
-            )
+            sim_rows = res["results"]
+            if not sim_rows:
+                st.info("No similar apartments found.")
+            else:
+                df_res = pd.DataFrame(sim_rows)
+                st.dataframe(
+                    df_res,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={"link": st.column_config.LinkColumn("Listing Link")},
+                )
 
 
 def main() -> None:

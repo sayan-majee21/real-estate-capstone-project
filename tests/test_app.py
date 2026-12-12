@@ -29,12 +29,40 @@ def test_cold_start_load_all_data_without_pickles():
     assert data["cosine_sim3"].shape == (246, 246)
     assert {"latitude", "longitude", "sector", "price_per_sqft"}.issubset(data["viz_df"].columns)
     assert len(data["feature_text"]) > 100
+    assert data["sim_matrix"].shape == (246, 246)
+    assert len(data["apartments_by_name"]) == 246
+    assert len(data["listings"]) > 3000
+    assert len(data["sector_summary"]) > 50
 
 
 def test_health_endpoint(client):
-    res = client.get("/health")
+    res = client.get("/health", headers={"X-Request-ID": "trace-abc"})
     assert res.status_code == 200
     assert res.json() == {"status": "ok"}
+    assert res.headers.get("x-request-id") == "trace-abc"
+    assert float(res.headers.get("x-process-time-ms", "-1")) >= 0.0
+
+
+def test_health_readiness_returns_503_before_lifespan():
+    unready_app = create_app(WORKTREE_ROOT)
+    unready_client = TestClient(unready_app)
+    res = unready_client.get("/health")
+    assert res.status_code == 503
+    assert "x-request-id" in res.headers
+
+
+def test_openapi_explicit_response_schemas(client):
+    schema = client.get("/openapi.json").json()
+    expected = {
+        ("/health", "get"): "HealthResponse",
+        ("/options", "get"): "OptionsResponse",
+        ("/predict", "post"): "PredictResponse",
+        ("/analytics", "get"): "AnalyticsResponse",
+        ("/recommend", "post"): "RecommendResponse",
+    }
+    for (path, method), model_name in expected.items():
+        ref = schema["paths"][path][method]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+        assert ref.endswith(f"/{model_name}")
 
 
 def test_options_endpoint(client):
@@ -90,6 +118,12 @@ def test_predict_endpoint_rejects_invalid_area_and_handles_unknown_sector(client
     }
     assert client.post("/predict", json=bad_payload).status_code == 422
 
+    bad_type = {**bad_payload, "built_up_area": 1200.0, "property_type": "villa"}
+    assert client.post("/predict", json=bad_type).status_code == 422
+
+    blank_sector = {**bad_payload, "built_up_area": 1200.0, "sector": "   "}
+    assert client.post("/predict", json=blank_sector).status_code == 422
+
     unknown_sector = {**bad_payload, "built_up_area": 1200.0, "sector": "unknown_sector_999"}
     res = client.post("/predict", json=unknown_sector)
     assert res.status_code == 200
@@ -138,6 +172,15 @@ def test_recommend_landmark_and_similar_modes(client):
     missing_res = client.post("/recommend", json={"mode": "similar", "property_name": "No Such Society"})
     assert missing_res.status_code == 404
 
+    missing_landmark_arg = client.post("/recommend", json={"mode": "landmark", "max_km": 5.0})
+    assert missing_landmark_arg.status_code == 422
+
+    missing_prop_arg = client.post("/recommend", json={"mode": "similar", "property_name": "   "})
+    assert missing_prop_arg.status_code == 422
+
+    unknown_landmark = client.post("/recommend", json={"mode": "landmark", "landmark": "No Such Landmark"})
+    assert unknown_landmark.status_code == 404
+
 
 def test_no_emojis_in_backend_and_app():
     import re
@@ -151,6 +194,7 @@ def test_no_emojis_in_backend_and_app():
 
 
 def test_streamlit_app_renders_all_views(client, monkeypatch):
+    from urllib.parse import urlsplit
     import requests
     from streamlit.testing.v1 import AppTest
 
@@ -167,8 +211,12 @@ def test_streamlit_app_renders_all_views(client, monkeypatch):
             if self.status_code >= 400:
                 raise requests.HTTPError(response=self)
 
-    monkeypatch.setattr(requests, "get", lambda url, params=None, timeout=30: _Resp(client.get(url.replace("http://127.0.0.1:8000", ""), params=params)))
-    monkeypatch.setattr(requests, "post", lambda url, json=None, timeout=30: _Resp(client.post(url.replace("http://127.0.0.1:8000", ""), json=json)))
+    def _route_path(url: str) -> str:
+        parsed = urlsplit(url)
+        return parsed.path + (f"?{parsed.query}" if parsed.query else "")
+
+    monkeypatch.setattr(requests, "get", lambda url, params=None, timeout=30: _Resp(client.get(_route_path(url), params=params)))
+    monkeypatch.setattr(requests, "post", lambda url, json=None, timeout=30: _Resp(client.post(_route_path(url), json=json)))
 
     at = AppTest.from_file(str(WORKTREE_ROOT / "app.py"), default_timeout=60)
     at.run()
@@ -210,3 +258,14 @@ def test_streamlit_app_handles_offline_backend(monkeypatch):
     at.run()
     assert not at.exception
     assert len(at.error) >= 1
+
+
+def test_streamlit_formats_fastapi_error_detail():
+    import requests
+    from app import format_api_error
+
+    resp = requests.Response()
+    resp.status_code = 404
+    resp._content = b'{"detail": "Property not found: Missing Tower"}'
+    err = requests.HTTPError("404 Client Error", response=resp)
+    assert format_api_error(err) == "Property not found: Missing Tower"
