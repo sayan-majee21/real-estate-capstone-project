@@ -54,7 +54,9 @@ desktop.ini
 data_viz1.csv
 catboost_info/
 
-# Local worktrees, pytest cache & Superpowers workspace
+# Local worktrees, pytest cache, tests & Superpowers workspace/docs
 .worktrees/
 .superpowers/
 .pytest_cache/
+tests/
+docs/superpowers/

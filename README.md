@@ -57,7 +57,6 @@ This project delivers a complete data science pipeline to solve these challenges
 │
 ├── backend.py                                             # FastAPI REST backend (prediction, analytics, recommender)
 ├── app.py                                                 # Plain multi-view Streamlit frontend
-├── tests/test_app.py                                      # Pytest unit & UI integration tests
 ├── requirements.txt                                       # Python dependencies
 ├── .gitignore                                             # Git ignore rules
 └── README.md                                              # Project documentation
@@ -166,12 +165,7 @@ The application uses a decoupled two-process setup (`backend.py` + `app.py`) ove
    ```
    *(If `pipeline.pkl`, `df.pkl`, `data_viz1.csv`, or `feature_text.pkl` are not present locally, `backend.py` automatically builds them from the tracked CSV files at startup.)*
 
-5. **Run Automated Tests**:
-   ```bash
-   pytest tests/test_app.py -v
-   ```
-
-6. **Launch Jupyter (Optional, for Notebooks)**:
+5. **Launch Jupyter (Optional, for Notebooks)**:
    ```bash
    jupyter notebook
    ```
