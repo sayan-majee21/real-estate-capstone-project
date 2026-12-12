@@ -7,6 +7,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 import category_encoders as ce
 import numpy as np
@@ -39,7 +40,8 @@ FEATURE_COLUMNS = [
 FURNISHING_MAP = {0.0: "unfurnished", 1.0: "semifurnished", 2.0: "furnished"}
 
 logger = logging.getLogger("gurgaon_api")
-NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
 
 class PredictRequest(BaseModel):
@@ -59,9 +61,9 @@ class PredictRequest(BaseModel):
 
 class RecommendRequest(BaseModel):
     mode: Literal["landmark", "similar"]
-    landmark: str | None = None
+    landmark: str | None = Field(None, max_length=150)
     max_km: float = Field(5.0, ge=0.0, le=100.0)
-    property_name: str | None = None
+    property_name: str | None = Field(None, max_length=150)
     top_n: int = Field(5, ge=1, le=25)
 
     @model_validator(mode="after")
@@ -173,6 +175,8 @@ def _load_or_train_model(base: Path) -> tuple[Pipeline, pd.DataFrame, pd.DataFra
             pipeline = pickle.load(f)
         with open(df_path, "rb") as f:
             X = pickle.load(f)
+        if not hasattr(pipeline, "predict") or not isinstance(X, pd.DataFrame):
+            raise TypeError("Invalid local pipeline or feature table pickle")
         return pipeline, X, post_fs_df
 
     X = post_fs_df[FEATURE_COLUMNS].copy()
@@ -226,6 +230,8 @@ def _load_analytics_sources(base: Path) -> tuple[pd.DataFrame, pd.DataFrame, str
         # Trusted local build artifact resolved under repo base_dir only.
         with open(feat_path, "rb") as f:
             feature_text = pickle.load(f)
+        if not isinstance(feature_text, str):
+            raise TypeError("Invalid local feature_text pickle")
     else:
         feature_text = _extract_feature_text(cleaned_v1_df, "overall")
 
@@ -298,6 +304,16 @@ def _distance_to_meters(distance_str: str) -> float | None:
     return None
 
 
+def safe_http_url(raw: object) -> str:
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        return ""
+    text = str(raw).strip()
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+        return text
+    return ""
+
+
 def _build_recommender_data(base: Path) -> dict:
     app_df = pd.read_csv(base / "appartments.csv").drop(22).reset_index(drop=True)
 
@@ -341,7 +357,7 @@ def _build_recommender_data(base: Path) -> dict:
         {
             "property_name": str(row["PropertyName"]),
             "property_subname": str(row["PropertySubName"]),
-            "link": str(row["Link"]),
+            "link": safe_http_url(row["Link"]),
         }
         for _, row in app_df.iterrows()
     ]
@@ -441,16 +457,18 @@ def create_app(base_dir: Path | str = ".") -> FastAPI:
 
     @api_app.middleware("http")
     async def add_request_context(request: Request, call_next) -> Response:
-        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+        raw_id = request.headers.get("X-Request-ID", "").strip()
+        request_id = raw_id if _REQUEST_ID_RE.fullmatch(raw_id) else uuid.uuid4().hex[:12]
         start = time.perf_counter()
         response = await call_next(request)
         duration_ms = (time.perf_counter() - start) * 1000.0
+        safe_path = request.url.path.replace("\r", "").replace("\n", "")
         response.headers["X-Request-ID"] = request_id
         response.headers["X-Process-Time-Ms"] = f"{duration_ms:.2f}"
         logger.info(
             "method=%s path=%s status=%s duration_ms=%.2f request_id=%s",
             request.method,
-            request.url.path,
+            safe_path,
             response.status_code,
             duration_ms,
             request_id,
@@ -530,7 +548,7 @@ def create_app(base_dir: Path | str = ".") -> FastAPI:
         }
 
     @api_app.get("/analytics", response_model=AnalyticsResponse)
-    def analytics(sector: str = Query("overall")):
+    def analytics(sector: str = Query("overall", min_length=1, max_length=120)):
         data = api_app.state.data
         cleaned_v1_df: pd.DataFrame = data["cleaned_v1_df"]
         feature_text = data["feature_text"] if sector == "overall" else _extract_feature_text(cleaned_v1_df, sector)

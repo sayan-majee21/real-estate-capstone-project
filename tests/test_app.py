@@ -269,3 +269,48 @@ def test_streamlit_formats_fastapi_error_detail():
     resp._content = b'{"detail": "Property not found: Missing Tower"}'
     err = requests.HTTPError("404 Client Error", response=resp)
     assert format_api_error(err) == "Property not found: Missing Tower"
+
+
+def test_security_request_id_sanitization_and_string_bounds(client):
+    import re
+
+    for unsafe_id in ["bad header with spaces", "a" * 120, "inject;log=true"]:
+        res = client.get("/health", headers={"X-Request-ID": unsafe_id})
+        assert res.status_code == 200
+        returned_id = res.headers.get("x-request-id", "")
+        assert returned_id != unsafe_id
+        assert re.fullmatch(r"[A-Za-z0-9._-]{1,64}", returned_id)
+
+    assert client.get("/analytics", params={"sector": "s" * 200}).status_code == 422
+    assert client.post("/recommend", json={"mode": "landmark", "landmark": "l" * 200}).status_code == 422
+
+    oversized_predict = {
+        "property_type": "flat",
+        "sector": "s" * 200,
+        "bedRoom": 2.0,
+        "bathroom": 2.0,
+        "balcony": "1",
+        "agePossession": "New Property",
+        "built_up_area": 1000.0,
+        "servant_room": 0.0,
+        "store_room": 0.0,
+        "furnishing_type": "unfurnished",
+        "luxury_category": "Low",
+        "floor_category": "Low Floor",
+    }
+    assert client.post("/predict", json=oversized_predict).status_code == 422
+
+
+def test_security_safe_url_helpers():
+    from app import resolve_api_url
+    from backend import safe_http_url
+
+    assert safe_http_url("https://www.99acres.com/sample") == "https://www.99acres.com/sample"
+    assert safe_http_url("javascript:alert(1)") == ""
+    assert safe_http_url("ftp://example.com/file") == ""
+
+    assert resolve_api_url("http://127.0.0.1:8000/") == "http://127.0.0.1:8000"
+    with pytest.raises(ValueError):
+        resolve_api_url("file:///etc/passwd")
+    with pytest.raises(ValueError):
+        resolve_api_url("http://user:pass@127.0.0.1:8000")

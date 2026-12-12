@@ -96,6 +96,29 @@ This project delivers a complete data science pipeline to solve these challenges
   - BHK area, price, and building type vectors (`cosine_sim2`)
   - Landmark proximity distance vectors (`cosine_sim3`)
 
+### 7. Web Application Architecture (Backend Endpoints & Frontend Views)
+The application uses a decoupled two-process setup (`backend.py` + `app.py`) over HTTP, precomputing similarity matrices and summary analytics once at startup with automatic CSV cold-start fallback when `.pkl` or `data_viz1.csv` artifacts are absent.
+
+#### Backend Endpoints (`backend.py`)
+- `GET /health` — Readiness probe verifying the ML pipeline and dataset loaded cleanly (`503` if unready, `200 {"status": "ok"}` once ready).
+- `GET /options` — Returns sorted UI selector choices (`property_types`, `sectors`, `balconies`, `age_options`, `furnishing_options`, `luxury_options`, `floor_options`, `landmarks`, `apartments`) and dataset summary KPIs.
+- `POST /predict` — Validates 12 property attributes with Pydantic and returns `predicted_cr`, 25th–75th percentile tree interval (`low_cr`–`high_cr`), `price_per_sqft`, `sector_median_cr`, and `sector_listing_count`.
+- `GET /analytics?sector=overall` — Serves precomputed sector averages, property listings, standardized Ridge price drivers, and amenity word-cloud text filtered by `sector`.
+- `POST /recommend` — Supports `"landmark"` radius filtering (`<= max_km`) and `"similar"` top-N apartment matching using weighted cosine similarities (`30 * cosine_sim1 + 20 * cosine_sim2 + 8 * cosine_sim3`).
+- `GET /docs` — Interactive OpenAPI / Swagger documentation generated from typed request/response Pydantic models.
+
+#### Frontend Views (`app.py`)
+- **Overview** — Displays high-level dataset metrics (total properties, sectors, apartments, median price) and navigation summary.
+- **Price Predictor** — Form collecting 12 property attributes to query `POST /predict` and render estimated price, typical range, rate/sq.ft., and sector median.
+- **Analytics** — Renders the OpenStreetMap sector price map, built-up area vs. price scatter plot, 1–4 BHK price distribution box plot, sector-filtered amenities word cloud, and Ridge price drivers bar chart.
+- **Recommender** — Toggles between **Search by Landmark** (radius search) and **Similar Apartments** (weighted similarity matches with clickable listing links).
+
+#### Configuration & Security Checkpoints
+- **`API_URL` Environment Variable:** Tells `app.py` where to reach the FastAPI server (defaults to `http://127.0.0.1:8000`). Validated at startup to allow only `http://` or `https://` URLs with no embedded credentials.
+- **Loopback Binding & No Wildcard CORS:** `uvicorn backend:app --reload` binds to `127.0.0.1:8000` by default and `app.py` calls the API server-side (`requests`), avoiding wildcard CORS exposure. Add TLS, authentication, and rate limiting behind a reverse proxy before public deployment.
+- **Pickle Trust Boundary:** `*.pkl` files (`pipeline.pkl`, `df.pkl`, `feature_text.pkl`) are gitignored local-only artifacts; never load untrusted `.pkl` files downloaded from external sources—delete them to cold-start safely from the tracked CSVs.
+- **Input, Header & Link Sanitization:** Pydantic enforces bounded numerics and `max_length` string constraints, middleware restricts `X-Request-ID` to `[A-Za-z0-9._-]{1,64}` to block log/header injection, and recommender links are filtered with `safe_http_url` (`http`/`https` only).
+
 ---
 
 ## 🚀 Getting Started
@@ -136,6 +159,9 @@ This project delivers a complete data science pipeline to solve these challenges
    uvicorn backend:app --reload
 
    # Terminal 2: Start Streamlit frontend (opens at http://localhost:8501)
+   # Optional: override backend URL if running on another host/port
+   # Windows PowerShell: $env:API_URL="http://127.0.0.1:8000"
+   # Linux / macOS:      export API_URL=http://127.0.0.1:8000
    streamlit run app.py
    ```
    *(If `pipeline.pkl`, `df.pkl`, `data_viz1.csv`, or `feature_text.pkl` are not present locally, `backend.py` automatically builds them from the tracked CSV files at startup.)*

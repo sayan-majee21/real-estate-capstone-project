@@ -1,4 +1,5 @@
 import os
+from urllib.parse import urlsplit
 
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -7,7 +8,16 @@ import requests
 import streamlit as st
 from wordcloud import WordCloud
 
-API_URL = os.getenv("API_URL", "http://127.0.0.1:8000").rstrip("/")
+
+def resolve_api_url(raw_url: str | None = None) -> str:
+    candidate = (os.getenv("API_URL", "http://127.0.0.1:8000") if raw_url is None else raw_url).strip().rstrip("/")
+    parsed = urlsplit(candidate)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError("Invalid API_URL: must be http:// or https:// without embedded credentials")
+    return candidate
+
+
+API_URL = resolve_api_url()
 
 
 def format_api_error(exc: requests.RequestException) -> str:
