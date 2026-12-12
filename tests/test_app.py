@@ -137,3 +137,76 @@ def test_recommend_landmark_and_similar_modes(client):
 
     missing_res = client.post("/recommend", json={"mode": "similar", "property_name": "No Such Society"})
     assert missing_res.status_code == 404
+
+
+def test_no_emojis_in_backend_and_app():
+    import re
+
+    emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+    for fname in ["backend.py", "app.py"]:
+        path = WORKTREE_ROOT / fname
+        assert path.exists(), f"Missing {fname}"
+        text = path.read_text(encoding="utf-8")
+        assert not emoji_re.search(text), f"Emoji found in {fname}"
+
+
+def test_streamlit_app_renders_all_views(client, monkeypatch):
+    import requests
+    from streamlit.testing.v1 import AppTest
+
+    class _Resp:
+        def __init__(self, r):
+            self._r = r
+            self.status_code = r.status_code
+            self.text = r.text
+
+        def json(self):
+            return self._r.json()
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise requests.HTTPError(response=self)
+
+    monkeypatch.setattr(requests, "get", lambda url, params=None, timeout=30: _Resp(client.get(url.replace("http://127.0.0.1:8000", ""), params=params)))
+    monkeypatch.setattr(requests, "post", lambda url, json=None, timeout=30: _Resp(client.post(url.replace("http://127.0.0.1:8000", ""), json=json)))
+
+    at = AppTest.from_file(str(WORKTREE_ROOT / "app.py"), default_timeout=60)
+    at.run()
+    assert not at.exception
+    assert len(at.metric) >= 3
+
+    # Switch to Price Predictor and submit
+    at.sidebar.radio[0].set_value("Price Predictor").run()
+    assert not at.exception
+    at.button[0].click().run()
+    assert not at.exception
+    assert len(at.metric) >= 2
+
+    # Switch to Analytics
+    at.sidebar.radio[0].set_value("Analytics").run()
+    assert not at.exception
+
+    # Switch to Recommender and run both modes
+    at.sidebar.radio[0].set_value("Recommender").run()
+    assert not at.exception
+    at.button[0].click().run()
+    assert not at.exception
+    at.radio[0].set_value("Similar Apartments").run()
+    assert not at.exception
+    at.button[0].click().run()
+    assert not at.exception
+    assert len(at.dataframe) >= 1
+
+
+def test_streamlit_app_handles_offline_backend(monkeypatch):
+    import requests
+    from streamlit.testing.v1 import AppTest
+
+    def _fail(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("Connection refused")
+
+    monkeypatch.setattr(requests, "get", _fail)
+    at = AppTest.from_file(str(WORKTREE_ROOT / "app.py"), default_timeout=30)
+    at.run()
+    assert not at.exception
+    assert len(at.error) >= 1
